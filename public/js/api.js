@@ -1,11 +1,14 @@
 /* ============API CLIENT=========== */
 const API_BASE = '/api';
-let authToken = localStorage.getItem('asetlab_token') || null;
+// Token disimpan per-tab (sessionStorage), bukan localStorage yang dibagi ke semua tab.
+// Ini mencegah sesi satu tab menimpa sesi tab lain di browser yang sama.
+let authToken = sessionStorage.getItem('asetlab_token') || null;
+localStorage.removeItem('asetlab_token');
 
 function setToken(token) {
   authToken = token;
-  if (token) localStorage.setItem('asetlab_token', token);
-  else localStorage.removeItem('asetlab_token');
+  if (token) sessionStorage.setItem('asetlab_token', token);
+  else sessionStorage.removeItem('asetlab_token');
 }
 
 async function apiRequest(method, path, body) {
@@ -46,6 +49,9 @@ const api = {
   createAsset: (data) => apiRequest('POST', '/assets', data),
   updateAsset: (id, data) => apiRequest('PUT', '/assets/' + id, data),
   deleteAsset: (id) => apiRequest('DELETE', '/assets/' + id),
+
+  getLocations: () => apiRequest('GET', '/locations'),
+  createLocation: (data) => apiRequest('POST', '/locations', data),
 
   getLoans: (params) => apiRequest('GET', '/loans' + (params ? ('?' + new URLSearchParams(params).toString()) : '')),
   getLoan: (id) => apiRequest('GET', '/loans/' + id),

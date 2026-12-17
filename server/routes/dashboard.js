@@ -15,22 +15,26 @@ function addDaysISO(iso, days) {
   return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
 }
 
+/** Lab aset ditentukan dari lokasi: kata kunci jaringan/netsec -> NetSec Lab, selain itu IoT Lab. */
+function labKey(asset) {
+  const lok = String(asset.lokasi || '').toLowerCase();
+  if (/netsec|net\s*sec|jaringan|network|keamanan/.test(lok)) return 'netsec';
+  return 'iot';
+}
+
 router.get('/summary', async (req, res) => {
   try {
     const range = req.query.range || '30';
 
     const assets = await db.query('SELECT * FROM assets');
     const totalJenis = assets.length;
+    const jenisIot = assets.filter(a => labKey(a) === 'iot').length;
+    const jenisNetsec = assets.filter(a => labKey(a) === 'netsec').length;
     const totalUnit = assets.reduce((s, a) => s + a.jumlah_total, 0);
     const totalTersedia = assets.reduce((s, a) => s + a.jumlah_tersedia, 0);
     const totalRusak = assets.reduce((s, a) => s + a.jumlah_rusak, 0);
     const totalDipinjam = totalUnit - totalTersedia - totalRusak;
     const [{ c: aktifCount }] = await db.query("SELECT COUNT(*) c FROM loans WHERE status IN ('Dipinjam','Menunggu Konfirmasi')");
-
-    const categoryBreakdown = await db.query(`
-      SELECT kategori, SUM(jumlah_total) AS total
-      FROM assets GROUP BY kategori ORDER BY total DESC
-    `);
 
     const today2 = todayISO();
     let startDate;
@@ -71,13 +75,12 @@ router.get('/summary', async (req, res) => {
     `);
     const activeItems = activeItemsRaw.map(r => ({
       ...r,
-      status_label: r.status === 'Menunggu Konfirmasi' ? 'Menunggu Konfirmasi' : (r.tanggal_rencana_kembali < today2 ? 'Terlambat' : 'Dipinjam')
+      status_label: r.status === 'Menunggu Konfirmasi' ? 'Menunggu Konfirmasi Admin' : (r.tanggal_rencana_kembali < today2 ? 'Terlambat' : 'Dipinjam')
     }));
 
     res.json({
-      kpi: { totalJenis, totalUnit, totalTersedia, totalDipinjam, totalRusak, aktifCount },
+      kpi: { totalJenis, jenisIot, jenisNetsec, totalUnit, totalTersedia, totalDipinjam, totalRusak, aktifCount },
       statusDist: { tersedia: totalTersedia, dipinjam: totalDipinjam, rusak: totalRusak },
-      categoryBreakdown,
       activity: {
         dates,
         dipinjam: dates.map(d => pinjamMap[d] || 0),

@@ -1,6 +1,9 @@
 const jwt = require('jsonwebtoken');
 
-const SECRET = process.env.JWT_SECRET || 'asetlab-dev-secret-jangan-dipakai-di-produksi';
+const SECRET = process.env.JWT_SECRET;
+if (!SECRET || SECRET.length < 32) {
+  throw new Error('JWT_SECRET wajib diatur dan minimal 32 karakter.');
+}
 
 function authenticate(req, res, next) {
   const header = req.headers.authorization || '';
@@ -9,7 +12,7 @@ function authenticate(req, res, next) {
     return res.status(401).json({ error: 'Token tidak ditemukan. Silakan login kembali.' });
   }
   try {
-    req.user = jwt.verify(token, SECRET);
+    req.user = jwt.verify(token, SECRET, { algorithms: ['HS256'] });
     next();
   } catch (err) {
     return res.status(401).json({ error: 'Sesi tidak valid atau sudah kedaluwarsa. Silakan login kembali.' });

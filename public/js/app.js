@@ -7,7 +7,35 @@ let rowCounter = 0;
 let currentActivityRange = 30;
 let assetsCache = [];
 let usersCache = [];
+let locationsCache = [];
+let pendingPinjamAsetId = null;
 const charts = {};
+const THEME_KEY = 'asetlab_theme';
+
+function updateThemeToggleLabel(theme){
+  const dark = theme === 'dark';
+  document.querySelectorAll('[data-theme-toggle]').forEach(btn=>{
+    btn.setAttribute('aria-label', dark ? 'Aktifkan mode terang' : 'Aktifkan mode gelap');
+    btn.title = dark ? 'Mode terang' : 'Mode gelap';
+  });
+}
+function applyTheme(theme, persist){
+  const next = theme === 'dark' ? 'dark' : 'light';
+  document.documentElement.dataset.theme = next;
+  document.documentElement.style.colorScheme = next;
+  if(persist) localStorage.setItem(THEME_KEY, next);
+  updateThemeToggleLabel(next);
+  if(session && currentView === 'dashboard' && document.getElementById('view-dashboard').classList.contains('active')){
+    renderDashboard();
+  }
+}
+function toggleTheme(){
+  applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark', true);
+}
+(function initTheme(){
+  const saved = localStorage.getItem(THEME_KEY);
+  applyTheme(saved === 'dark' ? 'dark' : 'light', false);
+})();
 
 const ICONS = {
   dashboard:'<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9"/><rect x="14" y="3" width="7" height="5"/><rect x="14" y="12" width="7" height="9"/><rect x="3" y="16" width="7" height="5"/></svg>',
@@ -23,9 +51,33 @@ const ICONS = {
   x:'<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>'
 };
 
+const ASET_KATEGORI = [
+  { kode: 'P1', nama: 'Peralatan 1' },
+  { kode: 'P2', nama: 'Peralatan 2' },
+  { kode: 'P3', nama: 'Peralatan 3' },
+  { kode: 'BU', nama: 'Bahan Umum' },
+  { kode: 'SPL', nama: 'Sarana Penunjang Lab' }
+];
+const ASET_KATEGORI_NAMA = Object.fromEntries(ASET_KATEGORI.map(c => [c.kode, c.nama]));
+function kategoriLabel(kode){
+  return ASET_KATEGORI_NAMA[kode] || kode || '-';
+}
+function loanKodeVisible(l){
+  return !!(l && Array.isArray(l.items) && l.items.length === 1 && l.items[0].asset_id);
+}
+function loanKodeText(l){
+  return loanKodeVisible(l) ? l.kode : '-';
+}
+
 /* =============UTIL=============== */
 function escapeHtml(str){
   return String(str ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+}
+function safeImageSrc(value){
+  return /^data:image\/(jpeg|png|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(String(value ?? '')) ? value : '';
+}
+function cssVar(name){
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 }
 function todayISO(){
   const d = new Date();
@@ -176,7 +228,7 @@ async function navigateTo(view){
 function statusBadgeClass(label){
   if(label==='Dikembalikan') return 'badge-neutral';
   if(label==='Terlambat') return 'badge-danger';
-  if(label==='Menunggu Konfirmasi') return 'badge-info';
+  if(label==='Menunggu Konfirmasi Admin') return 'badge-info';
   return 'badge-warn';
 }
 
@@ -251,8 +303,7 @@ async function renderAsetView(){
 
   const katSel = document.getElementById('aset-filter-kategori');
   if(isAdmin){
-    const cats = [...new Set(assetsCache.map(a=>a.kategori))].sort();
-    katSel.innerHTML = '<option value="">Semua Kategori</option>' + cats.map(c=>'<option value="'+escapeHtml(c)+'">'+escapeHtml(c)+'</option>').join('');
+    katSel.innerHTML = '<option value="">Semua Kategori</option>' + ASET_KATEGORI.map(c=>'<option value="'+c.kode+'">'+escapeHtml(c.kode+' - '+c.nama)+'</option>').join('');
     katSel.style.display = '';
   }else{
     katSel.style.display = 'none';
@@ -299,33 +350,39 @@ function renderAsetTable(){
   if(!isAdmin){
     tbody.innerHTML = pageRows.map(a=>{
       const ket = ketersediaanInfo(a);
+      const bisaPinjam = a.jumlah_tersedia>0 && a.status_admin!=='Maintenance';
       return '<tr>'+
-        '<td>'+escapeHtml(a.nama)+'</td>'+
-        '<td>'+escapeHtml(a.lokasi)+'</td>'+
-        '<td><span class="badge '+ket.cls+'"><span class="dot"></span>'+ket.label+'</span></td>'+
-        '<td><span class="badge '+kondisiBadgeClass(kondisiLabel(a))+'"><span class="dot"></span>'+kondisiLabel(a)+'</span></td>'+
-        '<td><button class="btn btn-ghost btn-sm" onclick="openAsetDetailModal('+a.id+')">'+ICONS.eye+'</button></td>'+
+        '<td data-label="Nama Barang">'+escapeHtml(a.nama)+'</td>'+
+        '<td data-label="Lokasi">'+escapeHtml(a.lokasi)+'</td>'+
+        '<td data-label="Ketersediaan"><span class="badge '+ket.cls+'"><span class="dot"></span>'+ket.label+'</span></td>'+
+        '<td data-label="Kondisi"><span class="badge '+kondisiBadgeClass(kondisiLabel(a))+'"><span class="dot"></span>'+kondisiLabel(a)+'</span></td>'+
+        '<td class="cell-actions-cell" data-label="Aksi"><div class="cell-actions">'+
+          '<button class="btn btn-accent btn-sm" onclick="pinjamAset('+a.id+')"'+(bisaPinjam?'':' disabled')+'>Pinjam</button>'+
+          '<button class="btn btn-ghost btn-sm" onclick="openAsetDetailModal('+a.id+')" title="Detail">'+ICONS.eye+'</button>'+
+        '</div></td>'+
       '</tr>';
     }).join('');
   }else{
     tbody.innerHTML = pageRows.map(a=>{
       const ket = ketersediaanInfo(a);
+      const bisaPinjam = a.jumlah_tersedia>0 && a.status_admin!=='Maintenance';
       const actions =
         '<div class="cell-actions">'+
+          '<button class="btn btn-accent btn-sm" onclick="pinjamAset('+a.id+')"'+(bisaPinjam?'':' disabled')+'>Pinjam</button>'+
           '<button class="btn btn-ghost btn-sm" onclick="openAsetDetailModal('+a.id+')" title="Detail">'+ICONS.eye+'</button>'+
           '<button class="btn btn-ghost btn-sm" onclick="openAsetModal('+a.id+')">'+ICONS.edit+'</button>'+
           '<button class="btn btn-danger btn-sm" onclick="deleteAset('+a.id+')">'+ICONS.trash+'</button>'+
         '</div>';
       return '<tr>'+
-        '<td class="cell-code">'+a.kode+'</td>'+
-        '<td>'+escapeHtml(a.nama)+(a.keterangan?'<div class="muted" style="font-size:11.5px;margin-top:2px;">'+escapeHtml(a.keterangan)+'</div>':'')+'</td>'+
-        '<td>'+escapeHtml(a.kategori)+'</td>'+
-        '<td>'+escapeHtml(a.lokasi)+'</td>'+
-        '<td>'+a.jumlah_total+'</td>'+
-        '<td>'+a.jumlah_tersedia+'</td>'+
-        '<td><span class="badge '+kondisiBadgeClass(kondisiLabel(a))+'"><span class="dot"></span>'+kondisiLabel(a)+'</span></td>'+
-        '<td><span class="badge '+ket.cls+'"><span class="dot"></span>'+ket.label+'</span></td>'+
-        '<td>'+actions+'</td>'+
+        '<td class="cell-code" data-label="Kode">'+escapeHtml(a.kode)+'</td>'+
+        '<td data-label="Nama Barang">'+escapeHtml(a.nama)+(a.keterangan?'<div class="muted" style="font-size:11.5px;margin-top:2px;">'+escapeHtml(a.keterangan)+'</div>':'')+'</td>'+
+        '<td data-label="Kategori">'+escapeHtml(a.kategori_nama || kategoriLabel(a.kategori))+'</td>'+
+        '<td data-label="Lokasi">'+escapeHtml(a.lokasi)+'</td>'+
+        '<td data-label="Jumlah">'+a.jumlah_total+'</td>'+
+        '<td data-label="Tersedia">'+a.jumlah_tersedia+'</td>'+
+        '<td data-label="Kondisi"><span class="badge '+kondisiBadgeClass(kondisiLabel(a))+'"><span class="dot"></span>'+kondisiLabel(a)+'</span></td>'+
+        '<td data-label="Ketersediaan"><span class="badge '+ket.cls+'"><span class="dot"></span>'+ket.label+'</span></td>'+
+        '<td class="cell-actions-cell" data-label="Aksi">'+actions+'</td>'+
       '</tr>';
     }).join('');
   }
@@ -338,36 +395,84 @@ function renderAsetTable(){
   });
 }
 
-function suggestNextKode(){
-  let maxN = 0;
-  assetsCache.forEach(a=>{
-    if(a.kode){
-      const m = a.kode.match(/(\d+)$/);
-      if(m) maxN = Math.max(maxN, parseInt(m[1],10));
-    }
-  });
-  return 'AST-' + String(maxN+1).padStart(4,'0');
-}
-
 let currentAsetFotoData = '';
 
-function openAsetModal(id){
+async function ensureLocations(force){
+  if(!force && locationsCache.length) return locationsCache;
+  locationsCache = await guard(api.getLocations());
+  return locationsCache;
+}
+
+function renderLocationList(){
+  const box = document.getElementById('kpi-locations');
+  if(!box) return;
+  if(!locationsCache.length){
+    box.innerHTML = '<div class="location-empty">Belum ada lokasi. Tambahkan lokasi untuk mulai mengelompokkan aset.</div>';
+    return;
+  }
+  const rows = locationsCache.slice().sort((a,b)=>Number(a.id)-Number(b.id));
+  box.innerHTML = rows.map((l,i)=>
+    '<div class="location-item">'+
+      '<span class="location-name" title="'+escapeHtml(l.nama)+'">'+(i+1)+'. Jenis Aset di '+escapeHtml(l.nama)+'</span>'+
+      '<b class="location-count">'+Number(l.jumlah_aset || 0)+'</b>'+
+    '</div>'
+  ).join('');
+}
+
+async function refreshLocations(){
+  try{ locationsCache = await guard(api.getLocations()); }catch(e){ return; }
+  renderLocationList();
+}
+
+function openLocationModal(){
+  const html =
+    '<div class="modal-head"><h3>Tambah Lokasi</h3><button class="modal-close" onclick="closeModal()">'+ICONS.x+'</button></div>'+
+    '<form id="location-form">'+
+      '<div class="field"><label>Nama Lokasi</label><input type="text" id="lf-nama" maxlength="255" required placeholder="mis. Lab Komputer 3" autocomplete="off"></div>'+
+      '<p class="hint">Lokasi ini akan muncul sebagai pilihan saat menambah atau mengubah aset.</p>'+
+      '<div class="modal-actions"><button type="button" class="btn btn-ghost" onclick="closeModal()">Batal</button><button type="submit" class="btn btn-primary">Simpan Lokasi</button></div>'+
+    '</form>';
+  openModal(html);
+  document.getElementById('location-form').addEventListener('submit', saveLocationForm);
+  const input = document.getElementById('lf-nama');
+  if(input) input.focus();
+}
+
+async function saveLocationForm(e){
+  e.preventDefault();
+  const nama = document.getElementById('lf-nama').value.trim();
+  if(!nama){ toast('Nama lokasi wajib diisi.', 'error'); return; }
+  try{ await guard(api.createLocation({nama})); }catch(err){ return; }
+  closeModal();
+  toast('Lokasi berhasil ditambahkan.', 'success');
+  await refreshLocations();
+}
+
+async function openAsetModal(id){
   const editing = !!id;
   const a = editing ? assetsCache.find(x=>x.id===id) : null;
+  try{ await ensureLocations(); }catch(e){ return; }
+  if(!locationsCache.length){
+    toast('Tambahkan lokasi terlebih dahulu melalui card Jenis Aset di dashboard.', 'error');
+    return;
+  }
   currentAsetFotoData = a ? (a.foto || '') : '';
   const dipinjamAktif = a ? (a.jumlah_total - a.jumlah_tersedia - a.jumlah_rusak) : 0;
-  const cats = ['Peralatan 1','Peralatan 2','Peralatan 3','Bahan Umum','Sarana Penunjang Lab'];
+  const knownLokasi = a && locationsCache.some(l=>l.nama === a.lokasi);
+  const lokasiOptions = locationsCache.map(l=>
+    '<option value="'+escapeHtml(l.nama)+'" '+(a&&a.lokasi===l.nama?'selected':'')+'>'+escapeHtml(l.nama)+'</option>'
+  ).join('');
+  const extraLokasi = a && a.lokasi && !knownLokasi
+    ? '<option value="'+escapeHtml(a.lokasi)+'" selected>'+escapeHtml(a.lokasi)+'</option>'
+    : '';
   const html =
     '<div class="modal-head"><h3>'+(editing?'Ubah Aset':'Tambah Aset Baru')+'</h3>'+
       '<button class="modal-close" onclick="closeModal()">'+ICONS.x+'</button></div>'+
     '<form id="aset-form">'+
       '<div class="form-grid">'+
-        (editing
-          ? '<div class="field"><label>Kode Aset</label><input type="text" value="'+escapeHtml(a.kode)+'" disabled></div>'
-          : '<div class="field"><label>Kode Aset</label><input type="text" id="af-kode" value="'+escapeHtml(suggestNextKode())+'" placeholder="mis. AST-0011"></div>'
-        )+
-        '<div class="field'+(editing?'':' full')+'"><label>Nama Barang</label><input type="text" id="af-nama" required value="'+(a?escapeHtml(a.nama):'')+'"></div>'+
-        '<div class="field"><label>Kategori</label><select id="af-kategori">'+cats.map(c=>'<option '+(a&&a.kategori===c?'selected':'')+'>'+c+'</option>').join('')+'</select></div>'+
+        '<div class="field"><label>Kode Aset</label><input type="text" value="'+(editing?escapeHtml(a.kode):'Otomatis sesuai kategori')+'" disabled class="locked-field"></div>'+
+        '<div class="field"><label>Nama Barang</label><input type="text" id="af-nama" required value="'+(a?escapeHtml(a.nama):'')+'"></div>'+
+        '<div class="field"><label>Kategori</label><select id="af-kategori">'+ASET_KATEGORI.map(c=>'<option value="'+c.kode+'" '+(a&&a.kategori===c.kode?'selected':'')+'>'+escapeHtml(c.kode+' - '+c.nama)+'</option>').join('')+'</select></div>'+
         '<div class="field"><label>Ketersediaan</label><select id="af-status-admin">'+
           ['Tersedia','Maintenance'].map(k=>'<option '+(a&&a.status_admin===k?'selected':'')+'>'+k+'</option>').join('')+
         '</select></div>'+
@@ -375,11 +480,13 @@ function openAsetModal(id){
         (editing ?
           '<div class="field"><label>Jumlah Rusak</label><input type="number" id="af-jumlah-rusak" min="0" step="1" value="'+a.jumlah_rusak+'"></div>'
           : '')+
-        '<div class="field'+(editing?'':' full')+'"><label>Lokasi</label><input type="text" id="af-lokasi" required value="'+(a?escapeHtml(a.lokasi):'')+'"></div>'+
+        '<div class="field"><label>Lokasi</label><select id="af-lokasi" required>'+
+          '<option value="" disabled '+(a?'':'selected')+'>-- Pilih lokasi --</option>'+extraLokasi+lokasiOptions+
+        '</select></div>'+
         '<div class="field full"><label>Spesifikasi Barang (opsional)</label><textarea id="af-spesifikasi" placeholder="mis. merk, tipe, tahun, kapasitas, dll.">'+(a?escapeHtml(a.spesifikasi||''):'')+'</textarea></div>'+
         '<div class="field full"><label>Foto Barang (opsional)</label>'+
           '<input type="file" id="af-foto-input" accept="image/*">'+
-          '<div id="af-foto-preview" style="margin-top:8px;">'+(currentAsetFotoData?'<img src="'+currentAsetFotoData+'" style="max-width:160px;max-height:120px;border-radius:8px;border:1px solid var(--line);">':'')+'</div>'+
+          '<div id="af-foto-preview" style="margin-top:8px;">'+(safeImageSrc(currentAsetFotoData)?'<img src="'+safeImageSrc(currentAsetFotoData)+'" style="max-width:160px;max-height:120px;border-radius:8px;border:1px solid var(--line);">':'')+'</div>'+
         '</div>'+
         '<div class="field full"><label>Keterangan (opsional)</label><textarea id="af-keterangan">'+(a?escapeHtml(a.keterangan||''):'')+'</textarea></div>'+
       '</div>'+
@@ -425,7 +532,7 @@ async function handleFotoInputChange(e){
   if(!file.type.startsWith('image/')){ toast('File harus berupa gambar.', 'error'); return; }
   try{
     currentAsetFotoData = await readImageCompressed(file, 800, 0.8);
-    document.getElementById('af-foto-preview').innerHTML = '<img src="'+currentAsetFotoData+'" style="max-width:160px;max-height:120px;border-radius:8px;border:1px solid var(--line);">';
+    document.getElementById('af-foto-preview').innerHTML = '<img src="'+safeImageSrc(currentAsetFotoData)+'" style="max-width:160px;max-height:120px;border-radius:8px;border:1px solid var(--line);">';
   }catch(err){
     toast(err.message || 'Gagal memproses gambar.', 'error');
   }
@@ -442,20 +549,19 @@ async function saveAsetForm(e, id){
   const keterangan = document.getElementById('af-keterangan').value.trim();
   const rusakEl = document.getElementById('af-jumlah-rusak');
   const jumlah_rusak = rusakEl ? parseInt(rusakEl.value, 10) : undefined;
-  const kodeEl = document.getElementById('af-kode');
-  const kode = kodeEl ? kodeEl.value.trim() : undefined;
   const foto = currentAsetFotoData;
 
   if(!nama || !lokasi || isNaN(jumlah_total) || jumlah_total<0){ toast('Lengkapi data dengan benar.', 'error'); return; }
   if(rusakEl && (isNaN(jumlah_rusak) || jumlah_rusak<0)){ toast('Jumlah rusak tidak valid.', 'error'); return; }
 
+  let saved;
   try{
-    if(id) await guard(api.updateAsset(id, {nama,kategori,jumlah_total,jumlah_rusak,lokasi,status_admin,spesifikasi,foto,keterangan}));
-    else await guard(api.createAsset({nama,kategori,jumlah_total,lokasi,status_admin,spesifikasi,foto,keterangan,kode}));
+    if(id) saved = await guard(api.updateAsset(id, {nama,kategori,jumlah_total,jumlah_rusak,lokasi,status_admin,spesifikasi,foto,keterangan}));
+    else saved = await guard(api.createAsset({nama,kategori,jumlah_total,lokasi,status_admin,spesifikasi,foto,keterangan}));
   }catch(err){ return; }
 
   closeModal();
-  toast(id ? 'Aset berhasil diperbarui.' : 'Aset baru berhasil ditambahkan.', 'success');
+  toast(id ? 'Aset berhasil diperbarui.' : 'Aset baru berhasil ditambahkan dengan kode '+saved.kode+'.', 'success');
   await renderAsetView();
 }
 
@@ -468,6 +574,18 @@ async function deleteAset(id){
   await renderAsetView();
 }
 
+/** Tombol "Pinjam" di Data Aset: buka menu Peminjaman dengan barang sudah terpilih. */
+function pinjamAset(id){
+  const a = assetsCache.find(x=>String(x.id)===String(id));
+  if(!a) return;
+  if(a.jumlah_tersedia<=0 || a.status_admin==='Maintenance'){
+    toast('Barang ini sedang tidak tersedia untuk dipinjam.', 'error');
+    return;
+  }
+  pendingPinjamAsetId = a.id;
+  navigateTo('peminjaman');
+}
+
 function openAsetDetailModal(id){
   const a = assetsCache.find(x=>x.id===id);
   if(!a) return;
@@ -475,9 +593,9 @@ function openAsetDetailModal(id){
   const ket = ketersediaanInfo(a);
   const html =
     '<div class="modal-head"><h3>Detail Barang</h3><button class="modal-close" onclick="closeModal()">'+ICONS.x+'</button></div>'+
-    (a.foto ? '<img src="'+a.foto+'" style="width:100%;max-height:260px;object-fit:contain;border-radius:10px;border:1px solid var(--line);background:var(--paper);margin-bottom:16px;">' : '')+
+    (safeImageSrc(a.foto) ? '<img src="'+safeImageSrc(a.foto)+'" style="width:100%;max-height:260px;object-fit:contain;border-radius:10px;border:1px solid var(--line);background:var(--paper);margin-bottom:16px;">' : '')+
     '<h3 style="font-size:17px;">'+escapeHtml(a.nama)+'</h3>'+
-    (isAdmin ? '<p class="card-sub" style="margin-top:2px;">'+escapeHtml(a.kode)+' · '+escapeHtml(a.kategori)+'</p>' : '')+
+    (isAdmin ? '<p class="card-sub" style="margin-top:2px;">'+escapeHtml(a.kode)+' · '+escapeHtml(a.kategori_nama || kategoriLabel(a.kategori))+'</p>' : '')+
     '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px 18px;margin:16px 0;font-size:12.5px;">'+
       '<div><span class="muted">Lokasi</span><br>'+escapeHtml(a.lokasi)+'</div>'+
       '<div><span class="muted">Ketersediaan</span><br><span class="badge '+ket.cls+'"><span class="dot"></span>'+ket.label+'</span></div>'+
@@ -504,7 +622,7 @@ function switchPeminjamanTab(tab){
 async function renderPeminjamanView(){
   const isUser = session.role!=='admin';
   const listLabel = document.getElementById('ptab-list-label');
-  listLabel.textContent = session.role==='admin' ? 'Daftar Peminjaman' : 'Peminjaman Saya';
+  listLabel.textContent = session.role==='admin' ? 'History Peminjaman' : 'History Peminjaman Saya';
 
   const namaEl = document.getElementById('pj-nama');
   const kategoriEl = document.getElementById('pj-kategori');
@@ -532,8 +650,20 @@ async function renderPeminjamanView(){
     assetsCache = await guard(api.getAssets());
   }catch(e){ assetsCache = []; }
   formItems = [{rowId:'row'+(++rowCounter), asetId:'', customNama:'', jumlah:1}];
+
+  // Datang dari tombol "Pinjam" di Data Aset: langsung pilih barang tersebut.
+  let fromPinjamButton = false;
+  if(pendingPinjamAsetId !== null){
+    const wanted = assetsCache.find(a=>String(a.id)===String(pendingPinjamAsetId));
+    pendingPinjamAsetId = null;
+    if(wanted && wanted.jumlah_tersedia>0 && wanted.status_admin!=='Maintenance'){
+      formItems = [{rowId:'row'+(++rowCounter), asetId:wanted.id, customNama:'', jumlah:1}];
+      fromPinjamButton = true;
+    }
+  }
+
   renderItemRows();
-  switchPeminjamanTab(currentPeminjamanTab);
+  switchPeminjamanTab(fromPinjamButton ? 'form' : currentPeminjamanTab);
 }
 
 function updateIdentitasLabel(){
@@ -556,24 +686,82 @@ function renderItemRows(){
   const availAssets = assetsCache.filter(a=>a.jumlah_tersedia>0 && a.status_admin!=='Maintenance').sort((a,b)=>a.nama.localeCompare(b.nama));
   const container = document.getElementById('item-rows');
   container.innerHTML = formItems.map(row=>{
-    const opts = availAssets.map(a=>'<option value="'+a.id+'" '+(String(row.asetId)===String(a.id)?'selected':'')+'>'+escapeHtml(a.nama)+' (tersedia: '+a.jumlah_tersedia+')</option>').join('');
     const isCustom = row.asetId==='__custom__';
+    const picked = (!isCustom && row.asetId) ? availAssets.find(a=>String(a.id)===String(row.asetId)) : null;
+    const pickHtml = isCustom
+      ? '<div class="item-pick filled"><span class="pick-name">Barang tidak terdaftar</span><span class="pick-meta">ketik manual</span></div>'
+      : '<button type="button" class="item-pick'+(picked?' filled':'')+'" onclick="openItemPicker(\''+row.rowId+'\')">'+
+          '<span class="pick-name">'+(picked?escapeHtml(picked.nama):'— Pilih barang terdaftar —')+'</span>'+
+          '<span class="pick-meta">'+(picked?('tersedia: '+picked.jumlah_tersedia):'pilih')+'</span>'+
+        '</button>';
     return '<div class="item-row-group">'+
       '<div class="item-row">'+
-        '<select onchange="updateItemRow(\''+row.rowId+'\',\'asetId\',this.value)">'+
-          '<option value="">— Pilih barang terdaftar —</option>'+
-          opts+
-          '<option value="__custom__" '+(isCustom?'selected':'')+'>✏️ Barang tidak terdaftar (ketik manual)</option>'+
-        '</select>'+
-        '<input type="number" min="1" value="'+row.jumlah+'" onchange="updateItemRow(\''+row.rowId+'\',\'jumlah\',this.value)">'+
+        pickHtml+
+        '<input type="number" min="1"'+(picked?' max="'+picked.jumlah_tersedia+'"':'')+' value="'+row.jumlah+'" onchange="updateItemRow(\''+row.rowId+'\',\'jumlah\',this.value)">'+
         '<button type="button" class="row-remove" onclick="removeItemRow(\''+row.rowId+'\')">'+ICONS.x.replace('icon','icon-sm')+'</button>'+
       '</div>'+
-      (isCustom ? '<input type="text" class="custom-nama-input" placeholder="Ketik nama barang yang tidak terdaftar..." value="'+escapeHtml(row.customNama||'')+'" oninput="updateItemRow(\''+row.rowId+'\',\'customNama\',this.value)">' : '')+
+      '<div class="item-row-sub">'+
+        (isCustom
+          ? '<button type="button" class="link-btn" onclick="setRowCustom(\''+row.rowId+'\',false)">Batal — pilih barang terdaftar</button>'
+          : '<button type="button" class="link-btn" onclick="setRowCustom(\''+row.rowId+'\',true)">Barang tidak terdaftar (ketik manual)</button>')+
+      '</div>'+
+      (isCustom ? '<input type="text" class="custom-nama-input" maxlength="20" placeholder="Nama barang tidak terdaftar (maks. 20 karakter)" value="'+escapeHtml(row.customNama||'')+'" oninput="updateItemRow(\''+row.rowId+'\',\'customNama\',this.value)">' : '')+
     '</div>';
   }).join('');
   if(!availAssets.length){
-    container.innerHTML = '<p class="hint" style="margin-bottom:8px;">Tidak ada aset terdaftar yang tersedia saat ini — kamu tetap bisa meminjam barang tidak terdaftar lewat opsi di dropdown.</p>' + container.innerHTML;
+    container.innerHTML = '<p class="hint" style="margin-bottom:8px;">Tidak ada aset terdaftar yang tersedia saat ini — kamu tetap bisa meminjam barang tidak terdaftar lewat opsi di bawah baris barang.</p>' + container.innerHTML;
   }
+}
+
+/* --- pop-up pemilihan barang terdaftar --- */
+let pickerRowId = null;
+function openItemPicker(rowId){
+  const avail = assetsCache.filter(a=>a.jumlah_tersedia>0 && a.status_admin!=='Maintenance').sort((a,b)=>a.nama.localeCompare(b.nama));
+  if(!avail.length){ toast('Tidak ada aset terdaftar yang tersedia saat ini.', 'error'); return; }
+  pickerRowId = rowId;
+  window.__pickerAssets = avail;
+  const searchIcon = '<svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>';
+  openModal(
+    '<div class="modal-head"><h3>Pilih Barang Terdaftar</h3><button class="modal-close" onclick="closeModal()">'+ICONS.x+'</button></div>'+
+    '<p class="card-sub" style="margin-bottom:12px;">Klik barang yang ingin Anda pinjam. Gunakan pencarian untuk menemukan barang lebih cepat.</p>'+
+    '<div class="search-box picker-search">'+searchIcon+'<input type="text" id="picker-search" placeholder="Cari nama, kode, kategori, atau lokasi..." oninput="filterPickerList()"></div>'+
+    '<div class="picker-list" id="picker-list"></div>'
+  );
+  filterPickerList();
+  const s = document.getElementById('picker-search');
+  if(s) s.focus();
+}
+function filterPickerList(){
+  const input = document.getElementById('picker-search');
+  const el = document.getElementById('picker-list');
+  if(!input || !el) return;
+  const q = input.value.trim().toLowerCase();
+  const rows = (window.__pickerAssets||[]).filter(a=>
+    !q || a.nama.toLowerCase().includes(q) || (a.kode&&a.kode.toLowerCase().includes(q)) ||
+    (a.kategori||'').toLowerCase().includes(q) || kategoriLabel(a.kategori).toLowerCase().includes(q) || (a.lokasi||'').toLowerCase().includes(q));
+  if(!rows.length){ el.innerHTML = '<div class="picker-empty">Tidak ada barang yang cocok dengan pencarian.</div>'; return; }
+  el.innerHTML = rows.map(a=>
+    '<button type="button" class="picker-item" onclick="pickAsset(\''+a.id+'\')">'+
+      '<span><span class="pi-name">'+escapeHtml(a.nama)+'</span>'+
+      '<span class="pi-meta">'+escapeHtml(a.kode||'')+' · '+escapeHtml(a.kategori_nama || kategoriLabel(a.kategori))+' · '+escapeHtml(a.lokasi)+'</span></span>'+
+      '<span class="pi-stock">'+a.jumlah_tersedia+' tersedia</span>'+
+    '</button>').join('');
+}
+function pickAsset(assetId){
+  const row = formItems.find(r=>r.rowId===pickerRowId);
+  const a = (window.__pickerAssets||[]).find(x=>String(x.id)===String(assetId));
+  if(!row || !a) return;
+  row.asetId = a.id;
+  if(row.jumlah > a.jumlah_tersedia) row.jumlah = a.jumlah_tersedia;
+  closeModal();
+  renderItemRows();
+}
+function setRowCustom(rowId, on){
+  const row = formItems.find(r=>r.rowId===rowId);
+  if(!row) return;
+  if(on){ row.asetId = '__custom__'; row.customNama = row.customNama || ''; }
+  else { row.asetId = ''; row.customNama = ''; }
+  renderItemRows();
 }
 function addItemRow(){ formItems.push({rowId:'row'+(++rowCounter), asetId:'', customNama:'', jumlah:1}); renderItemRows(); }
 function removeItemRow(rowId){
@@ -605,6 +793,19 @@ async function submitPeminjaman(e){
   if(!nama||!identitas||!kontak||!tglPinjam||!tglKembali||!keperluan){
     errBox.textContent='Mohon lengkapi seluruh data peminjam terlebih dahulu.'; errBox.style.display='block'; return;
   }
+  const LIMITS = { nama:25, identitas:20, kontak:16, keperluan:150, barang:20 };
+  if(nama.length > LIMITS.nama){
+    errBox.textContent='Nama peminjam maksimal '+LIMITS.nama+' karakter.'; errBox.style.display='block'; return;
+  }
+  if(identitas.length > LIMITS.identitas){
+    errBox.textContent='NIP/NIM maksimal '+LIMITS.identitas+' karakter.'; errBox.style.display='block'; return;
+  }
+  if(kontak.length > LIMITS.kontak){
+    errBox.textContent='Nomor HP/kontak maksimal '+LIMITS.kontak+' karakter.'; errBox.style.display='block'; return;
+  }
+  if(keperluan.length > LIMITS.keperluan){
+    errBox.textContent='Keperluan maksimal '+LIMITS.keperluan+' karakter.'; errBox.style.display='block'; return;
+  }
   if(tglKembali < tglPinjam){
     errBox.textContent='Rencana tanggal kembali tidak boleh sebelum tanggal pinjam.'; errBox.style.display='block'; return;
   }
@@ -614,6 +815,9 @@ async function submitPeminjaman(e){
     if(r.asetId==='__custom__'){
       const nm = (r.customNama||'').trim();
       if(!nm) continue;
+      if(nm.length > LIMITS.barang){
+        errBox.textContent='Nama barang tidak terdaftar maksimal '+LIMITS.barang+' karakter.'; errBox.style.display='block'; return;
+      }
       validItems.push({nama: nm, jumlah: Number(r.jumlah)});
     }else{
       validItems.push({asset_id: Number(r.asetId), jumlah: Number(r.jumlah)});
@@ -656,28 +860,78 @@ function filterAndRenderLoanTable(){
   const q = document.getElementById('loan-search').value.trim().toLowerCase();
   const fs = document.getElementById('loan-filter-status').value;
   const rows = rows0.filter(l=>{
-    if(q && !(l.kode.toLowerCase().includes(q) || l.nama_peminjam.toLowerCase().includes(q))) return false;
+    if(q && !((loanKodeVisible(l) && l.kode.toLowerCase().includes(q)) || l.nama_peminjam.toLowerCase().includes(q))) return false;
     if(fs && l.status_label!==fs) return false;
     return true;
   });
   const tbody = document.getElementById('loan-table-body');
-  if(!rows.length){ tbody.innerHTML = '<tr class="empty-row"><td colspan="8">Belum ada data peminjaman.</td></tr>'; return; }
+  if(!rows.length){ tbody.innerHTML = '<tr class="empty-row"><td colspan="8">Belum ada history peminjaman.</td></tr>'; return; }
   tbody.innerHTML = rows.map(l=>{
     const itemSummary = l.items.map(it=>it.nama_snapshot+' ×'+it.jumlah).join(', ');
     return '<tr>'+
-      '<td class="cell-code">'+l.kode+'</td>'+
-      '<td>'+escapeHtml(l.nama_peminjam)+'</td>'+
-      '<td>'+escapeHtml(l.kategori_peminjam)+'</td>'+
-      '<td>'+fmtTanggal(l.tanggal_pinjam)+'</td>'+
-      '<td>'+fmtTanggal(l.tanggal_rencana_kembali)+'</td>'+
-      '<td style="max-width:220px;font-size:12.5px;" class="muted">'+escapeHtml(itemSummary)+'</td>'+
-      '<td><span class="badge '+statusBadgeClass(l.status_label)+'"><span class="dot"></span>'+l.status_label+'</span></td>'+
-      '<td><button class="btn btn-ghost btn-sm" onclick="reprintLoan('+l.id+')">'+ICONS.printer+'</button></td>'+
+      '<td class="cell-code" data-label="Kode">'+loanKodeText(l)+'</td>'+
+      '<td data-label="Peminjam">'+escapeHtml(l.nama_peminjam)+'</td>'+
+      '<td data-label="Kategori">'+escapeHtml(l.kategori_peminjam)+'</td>'+
+      '<td data-label="Tgl Pinjam">'+fmtTanggal(l.tanggal_pinjam)+'</td>'+
+      '<td data-label="Rencana Kembali">'+fmtTanggal(l.tanggal_rencana_kembali)+'</td>'+
+      '<td style="max-width:220px;font-size:12.5px;" class="muted" data-label="Item">'+escapeHtml(itemSummary)+'</td>'+
+      '<td data-label="Status"><span class="badge '+statusBadgeClass(l.status_label)+'"><span class="dot"></span>'+l.status_label+'</span></td>'+
+      '<td class="cell-actions-cell" data-label="Aksi"><button class="btn btn-ghost btn-sm" onclick="reprintLoan('+l.id+')">'+ICONS.printer+'</button></td>'+
     '</tr>';
   }).join('');
 }
 
 /* =====================PENGEMBALIAN======================= */
+let pengembalianLoansCache = [];
+
+function openReturnFotoModal(loanId){
+  const l = pengembalianLoansCache.find(x=>x.id===loanId);
+  if(!l || !l.foto_pengembalian) return;
+  openModal(
+    '<div class="modal-head"><h3>Bukti Foto Pengembalian</h3><button class="modal-close" onclick="closeModal()">'+ICONS.x+'</button></div>'+
+    '<p class="card-sub" style="margin-bottom:12px;">Kode: <b class="cell-code">'+escapeHtml(loanKodeText(l))+'</b> — '+escapeHtml(l.nama_peminjam)+'</p>'+
+    '<img src="'+safeImageSrc(l.foto_pengembalian)+'" style="width:100%;max-height:400px;object-fit:contain;border-radius:10px;border:1px solid var(--line);background:var(--paper);">'+
+    '<div class="modal-actions"><button class="btn btn-ghost" onclick="closeReturnFotoModal()">Tutup</button></div>'
+  );
+}
+
+/** Modal review admin: detail pengembalian yang diajukan pengguna + aksi Reject/Confirm. */
+function openReturnReviewModal(loanId){
+  const l = pengembalianLoansCache.find(x=>x.id===loanId);
+  if(!l) return;
+  returnReviewLoanId = loanId;
+  const itemsRows = l.items.map(it=>{
+    const cls = it.kondisi_kembali==='Rusak' ? 'badge-danger' : 'badge-success';
+    return '<tr>'+
+      '<td>'+escapeHtml(it.nama_snapshot)+'</td>'+
+      '<td style="text-align:center;">'+it.jumlah+'</td>'+
+      '<td><span class="badge '+cls+'"><span class="dot"></span>'+escapeHtml(it.kondisi_kembali||'-')+'</span></td>'+
+    '</tr>';
+  }).join('');
+  const html =
+    '<div class="modal-head"><h3>Review Pengembalian</h3><button class="modal-close" onclick="closeModal()">'+ICONS.x+'</button></div>'+
+    '<div class="review-grid">'+
+      '<div><span class="muted">Kode Unik</span><br><b class="cell-code">'+loanKodeText(l)+'</b></div>'+
+      '<div><span class="muted">Nama Peminjam</span><br>'+escapeHtml(l.nama_peminjam)+'</div>'+
+      '<div><span class="muted">Tanggal Pinjam</span><br>'+fmtTanggal(l.tanggal_pinjam)+'</div>'+
+      '<div><span class="muted">Diajukan Pada</span><br>'+fmtTanggal(l.tanggal_kembali_aktual)+'</div>'+
+    '</div>'+
+    '<label style="display:block;font-size:12.5px;font-weight:600;color:var(--ink-soft);margin-bottom:6px;">Barang yang Dikembalikan</label>'+
+    '<table class="review-table"><thead><tr><th>Barang</th><th style="text-align:center;">Jumlah Kembali</th><th>Kondisi</th></tr></thead>'+
+    '<tbody>'+itemsRows+'</tbody></table>'+
+    (l.foto_pengembalian
+      ? '<div class="review-photo"><span class="muted" style="font-size:11.5px;">Bukti Foto</span><br>'+
+        '<img src="'+safeImageSrc(l.foto_pengembalian)+'" alt="Bukti foto pengembalian" onclick="openReturnFotoModal('+l.id+')" title="Klik untuk memperbesar"></div>'
+      : '<p class="hint" style="margin-top:12px;">Tidak ada bukti foto yang dilampirkan.</p>')+
+    '<div class="review-note"><span class="muted" style="font-size:11.5px;">Catatan Pengguna</span><br>'+
+      (l.catatan_pengembalian ? escapeHtml(l.catatan_pengembalian) : '<span class="muted">Tidak ada catatan.</span>')+'</div>'+
+    '<div class="modal-actions">'+
+      '<button class="btn btn-danger" onclick="rejectPendingReturn('+l.id+')">Reject</button>'+
+      '<button class="btn btn-primary" onclick="confirmPendingReturn('+l.id+')">Confirm</button>'+
+    '</div>';
+  openModal(html, true);
+}
+
 async function renderPengembalianView(){
   const isAdmin = session.role==='admin';
   const pendingSection = document.getElementById('pengembalian-pending-section');
@@ -687,6 +941,7 @@ async function renderPengembalianView(){
   tbody.innerHTML = '<tr class="empty-row"><td colspan="7">Memuat data...</td></tr>';
   let all;
   try{ all = await guard(api.getLoans()); }catch(e){ return; }
+  pengembalianLoansCache = all;
 
   if(isAdmin){
     pendingSection.classList.remove('hidden');
@@ -696,15 +951,13 @@ async function renderPengembalianView(){
       pendingBody.innerHTML = '<tr class="empty-row"><td colspan="5">Tidak ada pengajuan pengembalian yang menunggu konfirmasi.</td></tr>';
     }else{
       pendingBody.innerHTML = pending.map(l=>{
-        const itemSummary = l.items.map(it=>escapeHtml(it.nama_snapshot)+' ×'+it.jumlah+' <span class="muted">('+(it.kondisi_kembali||'-')+')</span>').join(', ');
         return '<tr>'+
-          '<td class="cell-code">'+l.kode+'</td>'+
-          '<td>'+escapeHtml(l.nama_peminjam)+'</td>'+
-          '<td style="max-width:280px;font-size:12.5px;">'+itemSummary+'</td>'+
-          '<td>'+fmtTanggal(l.tanggal_kembali_aktual)+'</td>'+
-          '<td><div class="cell-actions">'+
-            '<button class="btn btn-primary btn-sm" onclick="confirmPendingReturn('+l.id+')">Konfirmasi</button>'+
-            '<button class="btn btn-danger btn-sm" onclick="rejectPendingReturn('+l.id+')">Tolak</button>'+
+          '<td class="cell-code" data-label="Kode">'+loanKodeText(l)+'</td>'+
+          '<td data-label="Peminjam">'+escapeHtml(l.nama_peminjam)+'</td>'+
+          '<td style="max-width:280px;font-size:12.5px;" data-label="Item &amp; Kondisi">'+l.items.map(it=>escapeHtml(it.nama_snapshot)+' ×'+it.jumlah).join(', ')+'</td>'+
+          '<td data-label="Diajukan">'+fmtTanggal(l.tanggal_kembali_aktual)+'</td>'+
+          '<td class="cell-actions-cell" data-label="Aksi"><div class="cell-actions">'+
+            '<button class="btn btn-primary btn-sm" onclick="openReturnReviewModal('+l.id+')">Review</button>'+
           '</div></td>'+
         '</tr>';
       }).join('');
@@ -714,7 +967,10 @@ async function renderPengembalianView(){
   }
 
   aktifTitle.textContent = isAdmin ? 'Peminjaman Aktif' : 'Barang Sedang Anda Pinjam';
-  const rows = all.filter(l=>l.status==='Dipinjam').sort((a,b)=>a.tanggal_rencana_kembali.localeCompare(b.tanggal_rencana_kembali));
+  // Admin punya tabel khusus untuk pengajuan pengembalian; pengguna tetap melihat
+  // peminjaman yang menunggu konfirmasi admin di tabel ini.
+  const rows = all.filter(l=> l.status==='Dipinjam' || (!isAdmin && l.status==='Menunggu Konfirmasi'))
+    .sort((a,b)=>a.tanggal_rencana_kembali.localeCompare(b.tanggal_rencana_kembali));
 
   if(!rows.length){
     tbody.innerHTML = '<tr class="empty-row"><td colspan="7">Tidak ada peminjaman aktif yang perlu dikembalikan.</td></tr>';
@@ -722,20 +978,32 @@ async function renderPengembalianView(){
   }
   tbody.innerHTML = rows.map(l=>{
     const itemSummary = l.items.map(it=>it.nama_snapshot+' ×'+it.jumlah).join(', ');
+    const action = l.status==='Menunggu Konfirmasi'
+      ? '<span class="muted" style="font-size:12px;">Menunggu konfirmasi admin</span>'
+      : '<button class="btn btn-accent btn-sm" onclick="openReturnModal('+l.id+')">'+ICONS.undo+' Proses</button>';
     return '<tr>'+
-      '<td class="cell-code">'+l.kode+'</td>'+
-      '<td>'+escapeHtml(l.nama_peminjam)+'</td>'+
-      '<td>'+fmtTanggal(l.tanggal_pinjam)+'</td>'+
-      '<td>'+fmtTanggal(l.tanggal_rencana_kembali)+'</td>'+
-      '<td style="max-width:220px;font-size:12.5px;" class="muted">'+escapeHtml(itemSummary)+'</td>'+
-      '<td><span class="badge '+statusBadgeClass(l.status_label)+'"><span class="dot"></span>'+l.status_label+'</span></td>'+
-      '<td><button class="btn btn-accent btn-sm" onclick="openReturnModal('+l.id+')">'+ICONS.undo+' Proses</button></td>'+
+      '<td class="cell-code" data-label="Kode">'+loanKodeText(l)+'</td>'+
+      '<td data-label="Peminjam">'+escapeHtml(l.nama_peminjam)+'</td>'+
+      '<td data-label="Tgl Pinjam">'+fmtTanggal(l.tanggal_pinjam)+'</td>'+
+      '<td data-label="Rencana Kembali">'+fmtTanggal(l.tanggal_rencana_kembali)+'</td>'+
+      '<td style="max-width:220px;font-size:12.5px;" class="muted" data-label="Item">'+escapeHtml(itemSummary)+'</td>'+
+      '<td data-label="Status"><span class="badge '+statusBadgeClass(l.status_label)+'"><span class="dot"></span>'+l.status_label+'</span></td>'+
+      '<td class="cell-actions-cell" data-label="Aksi">'+action+'</td>'+
     '</tr>';
   }).join('');
 }
 
+let returnReviewLoanId = null;
+
+function closeReturnFotoModal(){
+  if(returnReviewLoanId !== null && pengembalianLoansCache.some(x=>x.id===returnReviewLoanId)) openReturnReviewModal(returnReviewLoanId);
+  else closeModal();
+}
+
 async function confirmPendingReturn(loanId){
   if(!confirm('Konfirmasi pengembalian ini? Stok aset akan diperbarui sesuai kondisi yang dilaporkan pengguna.')) return;
+  returnReviewLoanId = null;
+  closeModal();
   let updated;
   try{ updated = await guard(api.confirmReturn(loanId)); }catch(e){ return; }
   toast('Pengembalian dikonfirmasi, stok diperbarui.', 'success');
@@ -746,14 +1014,20 @@ async function confirmPendingReturn(loanId){
 
 async function rejectPendingReturn(loanId){
   if(!confirm('Tolak pengajuan pengembalian ini? Status akan kembali "Dipinjam" dan pengguna perlu mengajukan ulang.')) return;
+  returnReviewLoanId = null;
+  closeModal();
   try{ await guard(api.rejectReturn(loanId)); }catch(e){ return; }
   toast('Pengajuan pengembalian ditolak.', 'success');
   await renderPengembalianView();
 }
 
+let currentReturnFotoData = '';
+
 async function openReturnModal(loanId){
   let l;
   try{ l = await guard(api.getLoan(loanId)); }catch(e){ return; }
+
+  currentReturnFotoData = '';
 
   const isAdmin = session.role==='admin';
   const rowsHtml = l.items.map((it,idx)=>
@@ -764,16 +1038,32 @@ async function openReturnModal(loanId){
   ).join('');
   const html =
     '<div class="modal-head"><h3>Proses Pengembalian</h3><button class="modal-close" onclick="closeModal()">'+ICONS.x+'</button></div>'+
-    '<p class="card-sub">Kode: <b class="cell-code">'+l.kode+'</b> — Peminjam: '+escapeHtml(l.nama_peminjam)+'</p>'+
+    '<p class="card-sub">Kode: <b class="cell-code">'+loanKodeText(l)+'</b> — Peminjam: '+escapeHtml(l.nama_peminjam)+'</p>'+
     (isAdmin ? '' : '<p class="hint">Pengajuan ini akan diperiksa dan dikonfirmasi admin lab terlebih dahulu sebelum stok tersedia diperbarui.</p>')+
     '<form id="return-form" style="margin-top:14px;">'+
       '<label style="display:block;font-size:12.5px;font-weight:600;color:var(--ink-soft);margin-bottom:8px;">Kondisi barang saat dikembalikan</label>'+
       rowsHtml+
+      '<div class="field full" style="margin-top:14px;"><label>Bukti Foto Pengembalian</label>'+
+        '<input type="file" id="rc-foto-input" accept="image/*">'+
+        '<div id="rc-foto-preview" style="margin-top:8px;"></div>'+
+        '<p class="hint" style="margin-top:4px;">Masukkan bukti foto kondisi barang saat dikembalikan.</p>'+
+      '</div>'+
       '<div class="field full" style="margin-top:14px;"><label>Catatan (opsional)</label><textarea id="rc-catatan" placeholder="mis. kondisi fisik, kelengkapan, dll."></textarea></div>'+
       '<div class="modal-actions"><button type="button" class="btn btn-ghost" onclick="closeModal()">Batal</button>'+
       '<button type="submit" class="btn btn-primary">'+(isAdmin ? 'Konfirmasi &amp; Cetak Bukti' : 'Ajukan Pengembalian')+'</button></div>'+
     '</form>';
   openModal(html);
+  document.getElementById('rc-foto-input').addEventListener('change', async function(e){
+    const file = e.target.files && e.target.files[0];
+    if(!file) return;
+    if(!file.type.startsWith('image/')){ toast('File harus berupa gambar.', 'error'); return; }
+    try{
+      currentReturnFotoData = await readImageCompressed(file, 800, 0.8);
+      document.getElementById('rc-foto-preview').innerHTML = '<img src="'+safeImageSrc(currentReturnFotoData)+'" style="max-width:160px;max-height:120px;border-radius:8px;border:1px solid var(--line);">';
+    }catch(err){
+      toast(err.message || 'Gagal memproses gambar.', 'error');
+    }
+  });
   document.getElementById('return-form').addEventListener('submit', function(e){ confirmReturn(e, l); });
 }
 
@@ -784,9 +1074,10 @@ async function confirmReturn(e, loan){
     kondisi: document.getElementById('rc-'+idx).value
   }));
   const catatan = document.getElementById('rc-catatan').value.trim();
+  const foto_pengembalian = currentReturnFotoData || null;
 
   let updated;
-  try{ updated = await guard(api.returnLoan(loan.id, {items, catatan})); }catch(err){ return; }
+  try{ updated = await guard(api.returnLoan(loan.id, {items, catatan, foto_pengembalian})); }catch(err){ return; }
 
   closeModal();
   if(updated.status==='Dikembalikan'){
@@ -804,7 +1095,7 @@ function buildPeminjamanDoc(l){
   const itemsRows = l.items.map(it=>'<tr><td>'+escapeHtml(it.nama_snapshot)+'</td><td style="text-align:center;">'+it.jumlah+'</td></tr>').join('');
   return '<div class="print-doc">'+
     '<h2>Bukti Pengajuan Peminjaman Aset Laboratorium</h2>'+
-    '<div class="doc-sub">Kode: '+l.kode+' · Dicetak: '+fmtTanggal(todayISO())+'</div>'+
+    '<div class="doc-sub">Kode: '+loanKodeText(l)+' · Dicetak: '+fmtTanggal(todayISO())+'</div>'+
     '<div class="doc-meta">'+
       '<div><span>Nama Peminjam</span><br>'+escapeHtml(l.nama_peminjam)+'</div>'+
       '<div><span>Kategori</span><br>'+escapeHtml(l.kategori_peminjam)+'</div>'+
@@ -827,7 +1118,7 @@ function buildPengembalianDoc(l){
   ).join('');
   return '<div class="print-doc">'+
     '<h2>Bukti Pengembalian Aset Laboratorium</h2>'+
-    '<div class="doc-sub">Kode: '+l.kode+' · Dicetak: '+fmtTanggal(todayISO())+'</div>'+
+    '<div class="doc-sub">Kode: '+loanKodeText(l)+' · Dicetak: '+fmtTanggal(todayISO())+'</div>'+
     '<div class="doc-meta">'+
       '<div><span>Nama Peminjam</span><br>'+escapeHtml(l.nama_peminjam)+'</div>'+
       '<div><span>Kategori</span><br>'+escapeHtml(l.kategori_peminjam)+'</div>'+
@@ -836,6 +1127,7 @@ function buildPengembalianDoc(l){
       (l.catatan_pengembalian ? '<div style="grid-column:1/-1;"><span>Catatan</span><br>'+escapeHtml(l.catatan_pengembalian)+'</div>' : '')+
     '</div>'+
     '<table style="width:100%;border-collapse:collapse;"><thead><tr><th>Nama Barang</th><th style="width:80px;">Jumlah</th><th style="width:100px;">Kondisi</th></tr></thead><tbody>'+itemsRows+'</tbody></table>'+
+    (safeImageSrc(l.foto_pengembalian) ? '<div style="margin:18px 0;text-align:center;"><p style="font-size:12px;font-weight:600;color:#555;margin-bottom:8px;">Bukti Foto Pengembalian</p><img src="'+safeImageSrc(l.foto_pengembalian)+'" style="max-width:300px;max-height:220px;border-radius:8px;border:1px solid #ccc;"></div>' : '')+
     '<div class="sign-row">'+
       '<div class="sign-box">Yang Mengembalikan<div class="sign-line">'+escapeHtml(l.nama_peminjam)+'</div></div>'+
       '<div class="sign-box">PLP<div class="sign-line">&nbsp;</div></div>'+
@@ -883,12 +1175,12 @@ function filterAndRenderUsersTable(){
   if(!rows.length){ tbody.innerHTML = '<tr class="empty-row"><td colspan="6">Tidak ada pengguna yang cocok dengan pencarian.</td></tr>'; return; }
   tbody.innerHTML = rows.map(u=>
     '<tr>'+
-      '<td class="cell-code">'+escapeHtml(u.username)+'</td>'+
-      '<td>'+escapeHtml(u.nama)+'</td>'+
-      '<td><span class="badge '+(u.role==='admin'?'badge-warn':'badge-neutral')+'"><span class="dot"></span>'+(u.role==='admin'?'Admin':'User')+'</span></td>'+
-      '<td>'+escapeHtml(u.kategori||'-')+'</td>'+
-      '<td>'+escapeHtml(u.identitas||'-')+'</td>'+
-      '<td><div class="cell-actions">'+
+      '<td class="cell-code" data-label="Username">'+escapeHtml(u.username)+'</td>'+
+      '<td data-label="Nama">'+escapeHtml(u.nama)+'</td>'+
+      '<td data-label="Role"><span class="badge '+(u.role==='admin'?'badge-warn':'badge-neutral')+'"><span class="dot"></span>'+(u.role==='admin'?'Admin':'User')+'</span></td>'+
+      '<td data-label="Kategori">'+escapeHtml(u.kategori||'-')+'</td>'+
+      '<td data-label="Identitas">'+escapeHtml(u.identitas||'-')+'</td>'+
+      '<td class="cell-actions-cell" data-label="Aksi"><div class="cell-actions">'+
         '<button class="btn btn-ghost btn-sm" onclick="openUserModal('+u.id+')">'+ICONS.edit+'</button>'+
         '<button class="btn btn-danger btn-sm" onclick="deleteUser('+u.id+')">'+ICONS.trash+'</button>'+
       '</div></td>'+
@@ -904,7 +1196,7 @@ function openUserModal(id){
     '<form id="user-form">'+
       '<div class="form-grid">'+
         '<div class="field"><label>Username</label><input type="text" id="uf-username" required value="'+(u?escapeHtml(u.username):'')+'"></div>'+
-        '<div class="field"><label>Kata Sandi'+(editing?' (kosongkan jika tidak diubah)':'')+'</label><input type="text" id="uf-password" '+(editing?'':'required')+' placeholder="'+(editing?'••••••••':'')+'"></div>'+
+        '<div class="field"><label>Kata Sandi'+(editing?' (kosongkan jika tidak diubah)':'')+'</label><input type="password" id="uf-password" autocomplete="new-password" minlength="8" maxlength="128" '+(editing?'':'required')+' placeholder="'+(editing?'••••••••':'')+'"></div>'+
         '<div class="field full"><label>Nama Lengkap</label><input type="text" id="uf-nama" required value="'+(u?escapeHtml(u.nama):'')+'"></div>'+
         '<div class="field"><label>Role</label><select id="uf-role" onchange="toggleKategoriField()"><option value="user" '+(u&&u.role==='user'?'selected':'')+'>User</option><option value="admin" '+(u&&u.role==='admin'?'selected':'')+'>Admin</option></select></div>'+
         '<div class="field" id="uf-kategori-wrap"><label>Kategori</label><select id="uf-kategori"><option '+(u&&u.kategori==='Dosen'?'selected':'')+'>Dosen</option><option '+(u&&u.kategori==='Tendik'?'selected':'')+'>Tendik</option><option '+(u&&u.kategori==='Mahasiswa'?'selected':'')+'>Mahasiswa</option></select></div>'+
@@ -957,15 +1249,15 @@ async function deleteUser(id){
 async function renderDashboard(){
   let data;
   try{ data = await guard(api.getDashboard(currentActivityRange)); }catch(e){ return; }
+  try{ locationsCache = await guard(api.getLocations()); }catch(e){ locationsCache = []; }
 
   document.getElementById('kpi-jenis').textContent = data.kpi.totalJenis;
-  document.getElementById('kpi-unit').textContent = data.kpi.totalUnit;
   document.getElementById('kpi-dipinjam').textContent = data.kpi.totalDipinjam;
   document.getElementById('kpi-dipinjam-sub').textContent = data.kpi.aktifCount + ' transaksi aktif';
   document.getElementById('kpi-tersedia').textContent = data.kpi.totalTersedia;
 
+  renderLocationList();
   renderStatusChart(data.statusDist);
-  renderCategoryChart(data.categoryBreakdown);
   renderActivityChart(data.activity);
   renderActiveItemsTable(data.activeItems);
 }
@@ -996,51 +1288,42 @@ function renderStatusChart(dist){
     if(charts.status) charts.status.destroy();
     charts.status = new Chart(ctx, {
       type:'doughnut',
-      data:{ labels:['Tersedia','Dipinjam','Rusak/Maintenance'], datasets:[{ data:[dist.tersedia,dist.dipinjam,dist.rusak], backgroundColor:['#2F7D52','#7A5C00','#B23B2E'], borderWidth:0 }] },
+      data:{ labels:['Tersedia','Dipinjam','Rusak/Maintenance'], datasets:[{ data:[dist.tersedia,dist.dipinjam,dist.rusak], backgroundColor:[cssVar('--success'),cssVar('--accent-dark'),cssVar('--danger')], borderColor:cssVar('--surface'), borderWidth:2 }] },
       options:{
         responsive:true, maintainAspectRatio:false,
         cutout:'68%',
-        plugins:{ legend:{ position:'bottom', labels:{ boxWidth:10, font:{family:'IBM Plex Sans', size:11.5} } } }
+        plugins:{ legend:{ position:'bottom', labels:{ boxWidth:10, color:cssVar('--ink-soft'), font:{family:'IBM Plex Sans', size:11.5} } } }
       }
     });
   }, 'status ketersediaan');
-}
-function renderCategoryChart(categoryBreakdown){
-  safeRenderChart(function(){
-    const ctx = document.getElementById('chart-kategori');
-    if(charts.kategori) charts.kategori.destroy();
-    const rows = categoryBreakdown || [];
-    charts.kategori = new Chart(ctx, {
-      type:'bar',
-      data:{ labels: rows.map(x=>x.kategori), datasets:[{ data: rows.map(x=>x.total), backgroundColor:'#074B88', borderRadius:5, maxBarThickness:36 }] },
-      options:{
-        responsive:true, maintainAspectRatio:false,
-        plugins:{ legend:{display:false} },
-        scales:{
-          x:{ ticks:{font:{family:'IBM Plex Sans', size:11}}, grid:{display:false} },
-          y:{ beginAtZero:true, ticks:{stepSize:1, font:{family:'IBM Plex Mono', size:10.5}}, grid:{color:'#E6ECE8'} }
-        }
-      }
-    });
-  }, 'total barang');
 }
 function renderActivityChart(activity){
   safeRenderChart(function(){
     const labels = activity.dates.map(fmtTanggalPendek);
     const ctx = document.getElementById('chart-activity');
     if(charts.activity) charts.activity.destroy();
+    // Rentang panjang (90 hari, 6 bulan/180 hari, semua) pakai line chart supaya
+    // titik tanggal yang banyak tetap terbaca; rentang pendek tetap bar chart.
+    const useLine = currentActivityRange === 'all' || Number(currentActivityRange) >= 90;
+    function dataset(label, data, color){
+      if(useLine){
+        return { label, data, borderColor: color, backgroundColor: color, borderWidth: 2, tension: 0.3,
+                 fill: false, pointRadius: 2, pointHoverRadius: 4, pointBackgroundColor: color };
+      }
+      return { label, data, backgroundColor: color, borderRadius: 4, maxBarThickness: 16 };
+    }
     charts.activity = new Chart(ctx, {
-      type:'bar',
+      type: useLine ? 'line' : 'bar',
       data:{ labels, datasets:[
-        { label:'Dipinjam', data: activity.dipinjam, backgroundColor:'#D4A017', borderRadius:4, maxBarThickness:16 },
-        { label:'Dikembalikan', data: activity.dikembalikan, backgroundColor:'#074B88', borderRadius:4, maxBarThickness:16 }
+        dataset('Dipinjam', activity.dipinjam, cssVar('--accent-dark')),
+        dataset('Dikembalikan', activity.dikembalikan, cssVar('--primary'))
       ]},
       options:{
         responsive:true, maintainAspectRatio:false,
-        plugins:{ legend:{ position:'bottom', labels:{boxWidth:10, font:{family:'IBM Plex Sans', size:11.5}} } },
+        plugins:{ legend:{ position:'bottom', labels:{boxWidth:10, color:cssVar('--ink-soft'), font:{family:'IBM Plex Sans', size:11.5}} } },
         scales:{
-          x:{ ticks:{ font:{family:'IBM Plex Mono', size:10}, maxRotation:0, autoSkip:true, maxTicksLimit: 12 }, grid:{display:false} },
-          y:{ beginAtZero:true, ticks:{ stepSize:1, font:{family:'IBM Plex Mono', size:10} }, grid:{color:'#E6ECE8'} }
+          x:{ ticks:{ color:cssVar('--ink-soft'), font:{family:'IBM Plex Mono', size:10}, maxRotation:0, autoSkip:true, maxTicksLimit: 12 }, grid:{display:false} },
+          y:{ beginAtZero:true, ticks:{ stepSize:1, color:cssVar('--ink-soft'), font:{family:'IBM Plex Mono', size:10} }, grid:{color:cssVar('--line-soft')} }
         }
       }
     });
@@ -1050,8 +1333,8 @@ function renderActiveItemsTable(rows){
   const tbody = document.getElementById('active-items-body');
   if(!rows || !rows.length){ tbody.innerHTML = '<tr class="empty-row"><td colspan="5">Tidak ada barang yang sedang dipinjam.</td></tr>'; return; }
   tbody.innerHTML = rows.map(r=>
-    '<tr><td>'+escapeHtml(r.nama)+'</td><td>'+r.jumlah+'</td><td>'+escapeHtml(r.nama_peminjam)+'</td><td>'+fmtTanggal(r.tanggal_pinjam)+'</td>'+
-    '<td><span class="badge '+statusBadgeClass(r.status_label)+'"><span class="dot"></span>'+r.status_label+'</span></td></tr>'
+    '<tr><td data-label="Barang">'+escapeHtml(r.nama)+'</td><td data-label="Jumlah">'+r.jumlah+'</td><td data-label="Peminjam">'+escapeHtml(r.nama_peminjam)+'</td><td data-label="Sejak">'+fmtTanggal(r.tanggal_pinjam)+'</td>'+
+    '<td data-label="Status"><span class="badge '+statusBadgeClass(r.status_label)+'"><span class="dot"></span>'+r.status_label+'</span></td></tr>'
   ).join('');
 }
 

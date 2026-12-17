@@ -1,0 +1,33 @@
+[Unit]
+Description=AsetLab - Manajemen Aset Lab
+Documentation=file:///opt/asetlab/MIGRASI-PUBLIK.md
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=asetlab
+Group=asetlab
+WorkingDirectory=/opt/asetlab
+EnvironmentFile=/opt/asetlab/.env
+ExecStart=/usr/bin/node /opt/asetlab/server/index.js
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=20
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+LockPersonality=true
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

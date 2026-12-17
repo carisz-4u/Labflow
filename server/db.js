@@ -1,45 +1,86 @@
-const mysql = require('mysql2/promise');
+const { Pool, types } = require('pg');
 const bcrypt = require('bcryptjs');
 
 const DB_HOST = process.env.DB_HOST || 'localhost';
-const DB_PORT = process.env.DB_PORT || 3306;
-const DB_USER = process.env.DB_USER || 'root';
+const DB_PORT = process.env.DB_PORT || 5432;
+const DB_USER = process.env.DB_USER || 'postgres';
 const DB_PASSWORD = process.env.DB_PASSWORD || '';
 const DB_NAME = process.env.DB_NAME || 'asetlab';
+const DB_ADMIN_DB = process.env.DB_ADMIN_DB || 'postgres';
+const DB_SSL = String(process.env.DB_SSL || '').toLowerCase() === 'true';
+const SEED_DEMO = String(process.env.SEED_DEMO || '').toLowerCase() === 'true';
+
+types.setTypeParser(1082, (v) => v);
+types.setTypeParser(20, (v) => parseInt(v, 10));
+types.setTypeParser(1700, (v) => parseFloat(v));
 
 let pool;
 
+function quoteIdent(name) {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+    throw new Error('Nama database tidak valid: ' + name);
+  }
+  return '"' + name + '"';
+}
 
 async function initPool() {
-  const bootstrap = await mysql.createConnection({
-    host: DB_HOST, port: DB_PORT, user: DB_USER, password: DB_PASSWORD
+  const maintenance = new Pool({
+    host: DB_HOST, port: DB_PORT, user: DB_USER, password: DB_PASSWORD,
+    database: DB_ADMIN_DB, application_name: 'asetlab',
+    ssl: DB_SSL ? { rejectUnauthorized: false } : false
   });
-  await bootstrap.query('CREATE DATABASE IF NOT EXISTS `' + DB_NAME + '` CHARACTER SET utf8mb4');
-  await bootstrap.end();
+  const client = await maintenance.connect();
+  try {
+    const { rows } = await client.query('SELECT 1 FROM pg_database WHERE datname = $1', [DB_NAME]);
+    if (!rows.length) {
+      await client.query('CREATE DATABASE ' + quoteIdent(DB_NAME));
+    }
+  } finally {
+    client.release();
+    await maintenance.end();
+  }
 
-  pool = mysql.createPool({
-    host: DB_HOST, port: DB_PORT, user: DB_USER, password: DB_PASSWORD, database: DB_NAME,
-    waitForConnections: true, connectionLimit: 10, dateStrings: true
+  pool = new Pool({
+    host: DB_HOST, port: DB_PORT, user: DB_USER, password: DB_PASSWORD,
+    database: DB_NAME, max: 10, application_name: 'asetlab',
+    ssl: DB_SSL ? { rejectUnauthorized: false } : false
   });
+  pool.on('error', (err) => console.error('[db] idle client error:', err.message));
 }
 
 async function createSchema() {
   await pool.query(`
     CREATE TABLE IF NOT EXISTS users (
-      id INT AUTO_INCREMENT PRIMARY KEY,
+      id SERIAL PRIMARY KEY,
       username VARCHAR(100) UNIQUE NOT NULL,
       password_hash VARCHAR(255) NOT NULL,
       nama VARCHAR(255) NOT NULL,
       role VARCHAR(20) NOT NULL,
       kategori VARCHAR(50) NULL,
       identitas VARCHAR(100) NULL,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS locations (
+      id SERIAL PRIMARY KEY,
+      nama VARCHAR(255) NOT NULL,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  await pool.query('CREATE UNIQUE INDEX IF NOT EXISTS uq_locations_nama_lower ON locations (lower(nama))');
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      name VARCHAR(100) PRIMARY KEY,
+      applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
   `);
 
   await pool.query(`
     CREATE TABLE IF NOT EXISTS assets (
-      id INT AUTO_INCREMENT PRIMARY KEY,
+      id SERIAL PRIMARY KEY,
       kode VARCHAR(50) UNIQUE NOT NULL,
       nama VARCHAR(255) NOT NULL,
       kategori VARCHAR(100) NOT NULL,
@@ -49,20 +90,21 @@ async function createSchema() {
       lokasi VARCHAR(255) NOT NULL,
       status_admin VARCHAR(20) NOT NULL DEFAULT 'Tersedia',
       spesifikasi TEXT NULL,
-      foto LONGTEXT NULL,
+      foto TEXT NULL,
       keterangan TEXT NULL,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
   `);
 
   await pool.query(`
     CREATE TABLE IF NOT EXISTS loans (
-      id INT AUTO_INCREMENT PRIMARY KEY,
+      id SERIAL PRIMARY KEY,
       kode VARCHAR(50) UNIQUE NOT NULL,
       tanggal_pinjam DATE NOT NULL,
       tanggal_rencana_kembali DATE NOT NULL,
       tanggal_kembali_aktual DATE NULL,
+      tanggal_dikembalikan TIMESTAMP NULL,
       nama_peminjam VARCHAR(255) NOT NULL,
       kategori_peminjam VARCHAR(50) NOT NULL,
       identitas_peminjam VARCHAR(100) NOT NULL,
@@ -70,17 +112,21 @@ async function createSchema() {
       keperluan TEXT NOT NULL,
       status VARCHAR(30) NOT NULL DEFAULT 'Dipinjam',
       catatan_pengembalian TEXT NULL,
+      foto_pengembalian TEXT NULL,
       diajukan_oleh INT NOT NULL,
       diproses_oleh INT NULL,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
       FOREIGN KEY (diajukan_oleh) REFERENCES users(id),
       FOREIGN KEY (diproses_oleh) REFERENCES users(id)
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    )
   `);
+
+  await pool.query('ALTER TABLE loans ADD COLUMN IF NOT EXISTS tanggal_dikembalikan TIMESTAMP NULL');
+  await pool.query("CREATE INDEX IF NOT EXISTS idx_loans_returned_purge ON loans(tanggal_dikembalikan) WHERE status = 'Dikembalikan'");
 
   await pool.query(`
     CREATE TABLE IF NOT EXISTS loan_items (
-      id INT AUTO_INCREMENT PRIMARY KEY,
+      id SERIAL PRIMARY KEY,
       loan_id INT NOT NULL,
       asset_id INT NULL,
       nama_snapshot VARCHAR(255) NOT NULL,
@@ -88,11 +134,72 @@ async function createSchema() {
       kondisi_kembali VARCHAR(20) NULL,
       FOREIGN KEY (loan_id) REFERENCES loans(id) ON DELETE CASCADE,
       FOREIGN KEY (asset_id) REFERENCES assets(id)
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    )
   `);
 
-  await pool.query('CREATE INDEX idx_loan_items_loan ON loan_items(loan_id)').catch(() => {});
-  await pool.query('CREATE INDEX idx_loans_diajukan ON loans(diajukan_oleh)').catch(() => {});
+  await pool.query('ALTER TABLE assets ADD COLUMN IF NOT EXISTS kategori VARCHAR(100)');
+  await pool.query(`
+    UPDATE assets
+    SET kategori = CASE lower(trim(kategori))
+      WHEN 'peralatan 1' THEN 'P1'
+      WHEN 'peralatan 2' THEN 'P2'
+      WHEN 'peralatan 3' THEN 'P3'
+      WHEN 'bahan umum' THEN 'BU'
+      WHEN 'sarana penunjang lab' THEN 'SPL'
+      ELSE upper(trim(kategori))
+    END
+    WHERE lower(trim(kategori)) IN ('peralatan 1','peralatan 2','peralatan 3','bahan umum','sarana penunjang lab')
+       OR upper(trim(kategori)) IN ('P1','P2','P3','BU','SPL')
+  `);
+  await pool.query('ALTER TABLE assets DROP CONSTRAINT IF EXISTS fk_assets_kategori');
+  await pool.query('DROP INDEX IF EXISTS uq_assets_kategori_id_nomor');
+  await pool.query('DROP INDEX IF EXISTS uq_assets_kategori_nomor');
+  await pool.query('ALTER TABLE assets DROP COLUMN IF EXISTS kategori_id');
+  await pool.query('ALTER TABLE assets DROP COLUMN IF EXISTS nomor_urut');
+  await pool.query('DROP TABLE IF EXISTS categories');
+  await pool.query('CREATE INDEX IF NOT EXISTS idx_loan_items_loan ON loan_items(loan_id)');
+  await pool.query('CREATE INDEX IF NOT EXISTS idx_loans_diajukan ON loans(diajukan_oleh)');
+
+  for (const table of ['users', 'assets', 'loans', 'loan_items', 'locations']) {
+    await pool.query(`
+      SELECT setval(
+        pg_get_serial_sequence($1, 'id'),
+        GREATEST((SELECT COALESCE(MAX(id), 0) FROM ${table}), 1),
+        (SELECT COUNT(*) FROM ${table}) > 0
+      )
+    `, [table]);
+  }
+
+  await pool.query(`
+    CREATE OR REPLACE FUNCTION set_updated_at() RETURNS TRIGGER AS $$
+    BEGIN
+      NEW.updated_at = CURRENT_TIMESTAMP;
+      RETURN NEW;
+    END;
+    $$ LANGUAGE plpgsql
+  `);
+  await pool.query('DROP TRIGGER IF EXISTS trg_assets_updated_at ON assets');
+  await pool.query(`
+    CREATE TRIGGER trg_assets_updated_at
+    BEFORE UPDATE ON assets
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at()
+  `);
+}
+
+function toPg(sql) {
+  let i = 0;
+  return sql.replace(/\?/g, () => '$' + (++i));
+}
+
+function run(client, sql, params, wantInsertId) {
+  const isInsert = /^\s*insert\s/i.test(sql);
+  const needsReturning = wantInsertId && isInsert && !/\breturning\b/i.test(sql);
+  const finalSql = needsReturning ? sql.replace(/;\s*$/, '') + ' RETURNING id' : sql;
+  return client.query(toPg(finalSql), params || []).then((result) => ({
+    insertId: needsReturning && result.rows[0] ? result.rows[0].id : undefined,
+    rowCount: result.rowCount,
+    rows: result.rows
+  }));
 }
 
 function todayISO(offsetDays) {
@@ -102,35 +209,42 @@ function todayISO(offsetDays) {
 }
 
 async function seedIfEmpty() {
-  const [[{ c }]] = await pool.query('SELECT COUNT(*) c FROM users');
-  if (c > 0) return;
+  const row = await queryOne('SELECT COUNT(*) c FROM users');
+  if (row.c > 0) return;
+  if (!SEED_DEMO) {
+    console.log('[seed] Database kosong. Seed data demo dilewati karena SEED_DEMO bukan true.');
+    console.log('[seed] Set SEED_DEMO=true hanya untuk pengembangan, lalu buat/ganti akun sebelum publikasi.');
+    return;
+  }
 
   console.log('[seed] Database kosong terdeteksi, mengisi data awal (akun demo, aset, contoh transaksi)...');
 
   const hash = (pw) => bcrypt.hashSync(pw, 10);
-  const [u1] = await pool.query('INSERT INTO users (username,password_hash,nama,role,kategori,identitas) VALUES (?,?,?,?,?,?)', ['admin', hash('admin123'), 'Administrator Lab', 'admin', null, '-']);
-  const [u2] = await pool.query('INSERT INTO users (username,password_hash,nama,role,kategori,identitas) VALUES (?,?,?,?,?,?)', ['dosen1', hash('dosen123'), 'Dr. Budi Santoso, M.Kom', 'user', 'Dosen', '198203102010121001']);
-  const [u3] = await pool.query('INSERT INTO users (username,password_hash,nama,role,kategori,identitas) VALUES (?,?,?,?,?,?)', ['tendik1', hash('tendik123'), 'Siti Aminah, A.Md', 'user', 'Tendik', '199001152015032002']);
-  const [u4] = await pool.query('INSERT INTO users (username,password_hash,nama,role,kategori,identitas) VALUES (?,?,?,?,?,?)', ['mhs1', hash('mhs123'), 'Andi Wijaya', 'user', 'Mahasiswa', '2110511034']);
-  const [u5] = await pool.query('INSERT INTO users (username,password_hash,nama,role,kategori,identitas) VALUES (?,?,?,?,?,?)', ['kelasA', hash('kelasA123'), 'Akun Bersama Kelas A', 'user', 'Mahasiswa', '-']);
+  const u1 = await execute('INSERT INTO users (username,password_hash,nama,role,kategori,identitas) VALUES (?,?,?,?,?,?)', ['admin', hash('admin123'), 'Administrator Lab', 'admin', null, '-']);
+  const u2 = await execute('INSERT INTO users (username,password_hash,nama,role,kategori,identitas) VALUES (?,?,?,?,?,?)', ['dosen1', hash('dosen123'), 'Dr. Budi Santoso, M.Kom', 'user', 'Dosen', '198203102010121001']);
+  const u3 = await execute('INSERT INTO users (username,password_hash,nama,role,kategori,identitas) VALUES (?,?,?,?,?,?)', ['tendik1', hash('tendik123'), 'Siti Aminah, A.Md', 'user', 'Tendik', '199001152015032002']);
+  const u4 = await execute('INSERT INTO users (username,password_hash,nama,role,kategori,identitas) VALUES (?,?,?,?,?,?)', ['mhs1', hash('mhs123'), 'Andi Wijaya', 'user', 'Mahasiswa', '2110511034']);
+  await execute('INSERT INTO users (username,password_hash,nama,role,kategori,identitas) VALUES (?,?,?,?,?,?)', ['kelasA', hash('kelasA123'), 'Akun Bersama Kelas A', 'user', 'Mahasiswa', '-']);
 
   const assetsSeed = [
-    ['Laptop Dell Latitude 5420', 'Peralatan 1', 10, 'Lab Komputer 1'],
-    ['PC Desktop Rakitan Core i5', 'Peralatan 1', 15, 'Lab Komputer 2'],
-    ['Proyektor Epson EB-X05', 'Peralatan 2', 4, 'Gudang Aset'],
-    ['Multimeter Digital Sanwa CD800a', 'Peralatan 2', 8, 'Lab Elektronika'],
-    ['Osiloskop Tektronix TBS1052B', 'Peralatan 2', 3, 'Lab Elektronika'],
-    ['Solder Station Quick 861DW', 'Peralatan 3', 6, 'Lab Elektronika'],
-    ['Mikroskop Digital USB 1000x', 'Peralatan 3', 5, 'Lab Biologi'],
-    ['Router Mikrotik RB750Gr3', 'Sarana Penunjang Lab', 6, 'Lab Jaringan'],
-    ['Kabel LAN Cat6 (roll 305m)', 'Bahan Umum', 12, 'Gudang Aset'],
-    ['Tang Crimping RJ45', 'Peralatan 3', 7, 'Lab Jaringan']
+    ['Laptop Dell Latitude 5420', 'P1', 10, 'Lab Komputer 1'],
+    ['PC Desktop Rakitan Core i5', 'P1', 15, 'Lab Komputer 2'],
+    ['Proyektor Epson EB-X05', 'P2', 4, 'Gudang Aset'],
+    ['Multimeter Digital Sanwa CD800a', 'P2', 8, 'Lab Elektronika'],
+    ['Osiloskop Tektronix TBS1052B', 'P2', 3, 'Lab Elektronika'],
+    ['Solder Station Quick 861DW', 'P3', 6, 'Lab Elektronika'],
+    ['Mikroskop Digital USB 1000x', 'P3', 5, 'Lab Biologi'],
+    ['Router Mikrotik RB750Gr3', 'SPL', 6, 'Lab Jaringan'],
+    ['Kabel LAN Cat6 (roll 305m)', 'BU', 12, 'Gudang Aset'],
+    ['Tang Crimping RJ45', 'P3', 7, 'Lab Jaringan']
   ];
   const assetIds = {};
+  const kategoriSeq = {};
   for (let i = 0; i < assetsSeed.length; i++) {
     const [nama, kategori, jumlah, lokasi] = assetsSeed[i];
-    const kode = 'AST-' + String(i + 1).padStart(4, '0');
-    const [info] = await pool.query(
+    kategoriSeq[kategori] = (kategoriSeq[kategori] || 0) + 1;
+    const kode = kategori + '.' + kategoriSeq[kategori];
+    const info = await execute(
       'INSERT INTO assets (kode,nama,kategori,jumlah_total,jumlah_tersedia,lokasi) VALUES (?,?,?,?,?,?)',
       [kode, nama, kategori, jumlah, jumlah, lokasi]
     );
@@ -142,17 +256,18 @@ async function seedIfEmpty() {
     const tanggal_rencana_kembali = todayISO(tglRencanaOffset);
     const status = tglKembaliOffset !== undefined ? 'Dikembalikan' : 'Dipinjam';
     const tanggal_kembali_aktual = tglKembaliOffset !== undefined ? todayISO(tglKembaliOffset) : null;
-    const [loanInfo] = await pool.query(
-      `INSERT INTO loans (kode,tanggal_pinjam,tanggal_rencana_kembali,tanggal_kembali_aktual,nama_peminjam,kategori_peminjam,identitas_peminjam,kontak,keperluan,status,diajukan_oleh,diproses_oleh)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-      [kode, tanggal_pinjam, tanggal_rencana_kembali, tanggal_kembali_aktual, nama, kategori, identitas, kontak, keperluan, status, diajukanOleh, diprosesOleh || null]
+    const tanggal_dikembalikan = tglKembaliOffset !== undefined ? tanggal_kembali_aktual : null;
+    const loanInfo = await execute(
+      `INSERT INTO loans (kode,tanggal_pinjam,tanggal_rencana_kembali,tanggal_kembali_aktual,tanggal_dikembalikan,nama_peminjam,kategori_peminjam,identitas_peminjam,kontak,keperluan,status,diajukan_oleh,diproses_oleh)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      [kode, tanggal_pinjam, tanggal_rencana_kembali, tanggal_kembali_aktual, tanggal_dikembalikan, nama, kategori, identitas, kontak, keperluan, status, diajukanOleh, diprosesOleh || null]
     );
     for (const [namaBarang, jumlah] of items) {
       const assetId = assetIds[namaBarang];
       const kondisi = tglKembaliOffset !== undefined ? 'Baik' : null;
-      await pool.query('INSERT INTO loan_items (loan_id,asset_id,nama_snapshot,jumlah,kondisi_kembali) VALUES (?,?,?,?,?)', [loanInfo.insertId, assetId, namaBarang, jumlah, kondisi]);
+      await execute('INSERT INTO loan_items (loan_id,asset_id,nama_snapshot,jumlah,kondisi_kembali) VALUES (?,?,?,?,?)', [loanInfo.insertId, assetId, namaBarang, jumlah, kondisi]);
       if (tglKembaliOffset === undefined) {
-        await pool.query('UPDATE assets SET jumlah_tersedia = jumlah_tersedia - ? WHERE id=?', [jumlah, assetId]);
+        await execute('UPDATE assets SET jumlah_tersedia = jumlah_tersedia - ? WHERE id=?', [jumlah, assetId]);
       }
     }
   }
@@ -161,13 +276,47 @@ async function seedIfEmpty() {
   await seedLoan('PJM-0002', -10, -3, 'Siti Aminah, A.Md', 'Tendik', '199001152015032002', '081200000002', 'Perbaikan Jaringan Gedung B', u3.insertId, [['Tang Crimping RJ45', 1], ['Router Mikrotik RB750Gr3', 1]]);
   await seedLoan('PJM-0003', -14, -10, 'Dr. Budi Santoso, M.Kom', 'Dosen', '198203102010121001', '081200000001', 'Kuliah Tamu Sistem Tertanam', u2.insertId, [['Proyektor Epson EB-X05', 1]], -9, u1.insertId);
 
-  console.log('[seed] Selesai. Login demo: admin/admin123, dosen1/dosen123, tendik1/tendik123, mhs1/mhs123, kelasA/kelasA123');
+  console.log('[seed] Selesai. Akun demo dibuat; ganti seluruh password default sebelum publikasi.');
 }
 
+/** Daftar lokasi mengikuti lokasi yang sudah dipakai aset. Lokasi baru ditambah lewat dashboard. */
+async function seedLocations() {
+  await pool.query(`
+    INSERT INTO locations (nama)
+    SELECT DISTINCT trim(lokasi)
+    FROM assets
+    WHERE lokasi IS NOT NULL AND trim(lokasi) <> ''
+    ON CONFLICT DO NOTHING
+  `);
+}
+
+/**
+ * Migrasi satu kali kode aset lama ke format <kategori>.<urutan>.
+ * Memakai prefix sementara agar pertukaran kode tidak melanggar UNIQUE.
+ */
+async function migrateAssetCodes() {
+  const marker = 'asset_codes_category_sequence_v1';
+  const done = await queryOne('SELECT name FROM schema_migrations WHERE name=?', [marker]);
+  if (done) return;
+
+  await transaction(async (tx) => {
+    const assets = await tx.query('SELECT id, kategori FROM assets ORDER BY kategori, id');
+    if (assets.length) {
+      await tx.execute("UPDATE assets SET kode = '__migrating__' || id");
+      const counters = {};
+      for (const asset of assets) {
+        const kategori = String(asset.kategori || 'X').trim() || 'X';
+        counters[kategori] = (counters[kategori] || 0) + 1;
+        await tx.execute('UPDATE assets SET kode=? WHERE id=?', [kategori + '.' + counters[kategori], asset.id]);
+      }
+    }
+    await tx.query('INSERT INTO schema_migrations (name) VALUES (?) ON CONFLICT DO NOTHING', [marker]);
+  });
+}
 
 async function query(sql, params) {
-  const [rows] = await pool.query(sql, params || []);
-  return rows;
+  const result = await pool.query(toPg(sql), params || []);
+  return result.rows;
 }
 
 async function queryOne(sql, params) {
@@ -176,28 +325,51 @@ async function queryOne(sql, params) {
 }
 
 async function execute(sql, params) {
-  const [result] = await pool.execute(sql, params || []);
-  return result;
+  return run(pool, sql, params, true);
+}
+
+async function backfillReturnedTimestamps() {
+  await pool.query(`
+    UPDATE loans
+    SET tanggal_dikembalikan = COALESCE(tanggal_kembali_aktual::timestamp, created_at)
+    WHERE status = 'Dikembalikan' AND tanggal_dikembalikan IS NULL
+  `);
+}
+
+async function purgeReturnedLoans() {
+  const result = await pool.query(`
+    DELETE FROM loans
+    WHERE status = 'Dikembalikan'
+      AND COALESCE(tanggal_dikembalikan, tanggal_kembali_aktual::timestamp, created_at) <= NOW() - INTERVAL '14 days'
+  `);
+  return result.rowCount;
 }
 
 async function transaction(fn) {
-  const conn = await pool.getConnection();
+  const client = await pool.connect();
   try {
-    await conn.beginTransaction();
+    await client.query('BEGIN');
     const txDb = {
-      query: async (sql, params) => { const [rows] = await conn.query(sql, params || []); return rows; },
-      queryOne: async (sql, params) => { const [rows] = await conn.query(sql, params || []); return rows[0] || null; },
-      execute: async (sql, params) => { const [result] = await conn.execute(sql, params || []); return result; }
+      query: async (sql, params) => { const result = await client.query(toPg(sql), params || []); return result.rows; },
+      queryOne: async (sql, params) => { const result = await client.query(toPg(sql), params || []); return result.rows[0] || null; },
+      execute: async (sql, params) => run(client, sql, params, true)
     };
     const result = await fn(txDb);
-    await conn.commit();
+    await client.query('COMMIT');
     return result;
   } catch (err) {
-    await conn.rollback();
+    await client.query('ROLLBACK');
     throw err;
   } finally {
-    conn.release();
+    client.release();
   }
+}
+
+async function close() {
+  if (!pool) return;
+  const current = pool;
+  pool = null;
+  await current.end();
 }
 
 let readyPromise = null;
@@ -208,10 +380,13 @@ function ready() {
       await initPool();
       await createSchema();
       await seedIfEmpty();
-      console.log('[db] Koneksi MySQL siap (database: ' + DB_NAME + ').');
+      await migrateAssetCodes();
+      await seedLocations();
+      await backfillReturnedTimestamps();
+      console.log('[db] Koneksi PostgreSQL siap (database: ' + DB_NAME + ').');
     })();
   }
   return readyPromise;
 }
 
-module.exports = { query, queryOne, execute, transaction, ready };
+module.exports = { query, queryOne, execute, transaction, ready, close, purgeReturnedLoans };

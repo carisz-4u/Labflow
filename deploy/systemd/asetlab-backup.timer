@@ -1,0 +1,11 @@
+[Unit]
+Description=Backup database AsetLab setiap hari
+
+[Timer]
+OnCalendar=*-*-* 02:00:00
+Persistent=true
+RandomizedDelaySec=10m
+Unit=asetlab-backup.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,13 @@
+[Unit]
+Description=Backup database AsetLab
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=asetlab
+Group=asetlab
+WorkingDirectory=/opt/asetlab
+ExecStart=/bin/bash /opt/asetlab/scripts/backup-db.sh
+Nice=10
+IOSchedulingClass=idle

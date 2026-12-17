@@ -1,0 +1,9 @@
+# Contoh konfigurasi Cloudflare Named Tunnel untuk AsetLab.
+# Salin ke /etc/cloudflared/config.yml, lalu ganti UUID dan hostname.
+tunnel: GANTI_TUNNEL_UUID
+credentials-file: /etc/cloudflared/GANTI_TUNNEL_UUID.json
+
+ingress:
+  - hostname: asetlab.example.ac.id
+    service: http://127.0.0.1:3000
+  - service: http_status:404

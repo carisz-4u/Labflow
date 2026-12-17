@@ -2,21 +2,30 @@
   "name": "asetlab",
   "version": "2.0.0",
   "private": true,
-  "description": "Sistem Manajemen Aset Internal Lab - full-stack (Express + MySQL)",
+  "description": "Sistem Manajemen Aset Internal Lab - full-stack (Express + PostgreSQL)",
   "main": "server/index.js",
   "engines": {
     "node": ">=18.0.0"
   },
   "scripts": {
     "start": "node server/index.js",
-    "dev": "node server/index.js"
+    "dev": "node server/index.js",
+    "migrate:mysql": "node scripts/migrate-mysql-to-pg.js"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
     "cors": "^2.8.5",
     "dotenv": "^16.4.5",
     "express": "^4.19.2",
+    "express-rate-limit": "^8.7.4",
+    "helmet": "^8.3.0",
     "jsonwebtoken": "^9.0.2",
+    "pg": "^8.13.1"
+  },
+  "devDependencies": {
     "mysql2": "^3.23.2"
+  },
+  "overrides": {
+    "qs": "^6.17.1"
   }
 }
