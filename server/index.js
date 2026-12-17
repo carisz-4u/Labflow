@@ -120,7 +120,7 @@ app.use(express.static(path.join(__dirname, '..', 'public'), {
 
 app.use('/api', (req, res) => res.status(404).json({ error: 'Endpoint tidak ditemukan.' }));
 
-// eslint-disable-next-line no-unused-vars
+
 app.use((err, req, res, next) => {
   if (res.headersSent) return next(err);
   if (err.type === 'entity.too.large') {

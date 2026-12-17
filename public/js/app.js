@@ -109,7 +109,7 @@ function closeModal(){ document.getElementById('modal-root').innerHTML=''; }
 function initials(name){
   return (name||'?').trim().split(/\s+/).slice(0,2).map(w=>w[0]).join('').toUpperCase();
 }
-/** Wrap an api.* promise: shows a toast on error, force-logout on 401, rethrows so callers can bail out. */
+
 async function guard(promise){
   try{
     return await promise;
@@ -177,8 +177,7 @@ function buildNav(){
 
 function toggleSidebar(){
   document.getElementById('app').classList.toggle('sidebar-open');
-  // Chart.js tidak selalu menangkap ukuran akhir kontainer saat lebarnya berubah lewat
-  // transisi CSS, jadi paksa semua grafik menghitung ulang ukurannya setelah animasi selesai.
+
   setTimeout(resizeAllCharts, 230);
 }
 function resizeAllCharts(){
@@ -236,10 +235,7 @@ function statusBadgeClass(label){
 let asetCurrentPage = 1;
 const ASET_PAGE_SIZE = 10;
 
-/**
- * Status ketersediaan efektif: 'Maintenance' (manual, admin) selalu menang.
- * Selain itu dihitung otomatis: habis (tersedia=0) < sebagian (tersedia <= dipinjam) < tersedia.
- */
+
 function ketersediaanInfo(a){
   if(a.status_admin==='Maintenance') return {key:'maintenance', label:'Maintenance', cls:'badge-neutral'};
   const dipinjam = a.jumlah_total - a.jumlah_tersedia - (a.jumlah_rusak||0);
@@ -248,7 +244,7 @@ function ketersediaanInfo(a){
   return {key:'tersedia', label:'Tersedia', cls:'badge-success'};
 }
 
-/** Komponen pagination generik yang bisa dipakai ulang untuk tabel manapun. */
+
 function renderPagination(containerId, totalItems, pageSize, currentPage, onPageChange){
   const container = document.getElementById(containerId);
   if(!container) return;
@@ -318,7 +314,7 @@ document.getElementById('aset-filter-kategori').addEventListener('change', reset
 document.getElementById('aset-filter-ketersediaan').addEventListener('change', resetAsetPageAndRender);
 
 function kondisiBadgeClass(label){ return label==='Rusak Sebagian' ? 'badge-danger' : 'badge-success'; }
-/** Jaga-jaga: kalau data lama/cache tidak punya kondisi_info, jangan sampai "undefined" muncul di layar. */
+
 function kondisiLabel(a){ return a.kondisi_info || 'Baik'; }
 
 function renderAsetTable(){
@@ -502,7 +498,7 @@ async function openAsetModal(id){
   document.getElementById('aset-form').addEventListener('submit', function(e){ saveAsetForm(e, id); });
 }
 
-/** Mengecilkan & mengompresi gambar jadi data URL base64 supaya ukurannya wajar disimpan di database. */
+
 function readImageCompressed(file, maxDim, quality){
   return new Promise(function(resolve, reject){
     const reader = new FileReader();
@@ -1108,7 +1104,7 @@ function buildPeminjamanDoc(l){
     '<table style="width:100%;border-collapse:collapse;"><thead><tr><th>Nama Barang</th><th style="width:80px;">Jumlah</th></tr></thead><tbody>'+itemsRows+'</tbody></table>'+
     '<div class="sign-row">'+
       '<div class="sign-box">Peminjam<div class="sign-line">'+escapeHtml(l.nama_peminjam)+'</div></div>'+
-      '<div class="sign-box">PLP<div class="sign-line">&nbsp;</div></div>'+
+      '<div class="sign-box">Sarana Prasarana<div class="sign-line">&nbsp;</div></div>'+
     '</div>'+
   '</div>';
 }
@@ -1130,7 +1126,7 @@ function buildPengembalianDoc(l){
     (safeImageSrc(l.foto_pengembalian) ? '<div style="margin:18px 0;text-align:center;"><p style="font-size:12px;font-weight:600;color:#555;margin-bottom:8px;">Bukti Foto Pengembalian</p><img src="'+safeImageSrc(l.foto_pengembalian)+'" style="max-width:300px;max-height:220px;border-radius:8px;border:1px solid #ccc;"></div>' : '')+
     '<div class="sign-row">'+
       '<div class="sign-box">Yang Mengembalikan<div class="sign-line">'+escapeHtml(l.nama_peminjam)+'</div></div>'+
-      '<div class="sign-box">PLP<div class="sign-line">&nbsp;</div></div>'+
+      '<div class="sign-box">Sarana Prasarana<div class="sign-line">&nbsp;</div></div>'+
     '</div>'+
   '</div>';
 }
